@@ -17,6 +17,9 @@ dependencies = [
     "urllib3 (>=2.8.0,<3.0.0)"
 ]
 
+[project.optional-dependencies]
+encryption = ["pyrage (>=1.2.0,<2.0.0)"]
+
 [project.scripts]
 git-remote-s3 = "git_remote_s3.remote:main"
 git-lfs-s3 = "git_remote_s3.lfs:main"

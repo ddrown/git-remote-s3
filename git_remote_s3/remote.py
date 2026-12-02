@@ -21,7 +21,7 @@ import concurrent.futures
 from threading import Lock
 
 import botocore.exceptions
-from git_remote_s3 import git
+from git_remote_s3 import git, crypto
 from .enums import UriScheme
 from .common import parse_git_url
 import botocore
@@ -157,6 +157,15 @@ class S3Remote:
 
             logger.info(f"fetched {bundle_path} {ref}")
 
+            if crypto.is_age_encrypted(bundle_path):
+                decrypted_path = f"{bundle_path}.dec"
+                try:
+                    crypto.decrypt_file(bundle_path, decrypted_path)
+                    os.replace(decrypted_path, bundle_path)
+                finally:
+                    if os.path.exists(decrypted_path):
+                        os.remove(decrypted_path)
+
             git.unbundle(folder=temp_dir, sha=sha, ref=ref)
             with self.fetched_refs_lock:
                 self.fetched_refs.append(sha)
@@ -250,7 +259,12 @@ class S3Remote:
             if current_remote_to_remove != remote_to_remove:
                 return f'error {remote_ref} "stale remote. Please fetch and retry."?\n'
 
-            with open(temp_file, "rb") as f:
+            upload_file = temp_file
+            if crypto.encryption_enabled():
+                upload_file = f"{temp_file}.age"
+                crypto.encrypt_file(temp_file, upload_file)
+
+            with open(upload_file, "rb") as f:
                 self.s3.put_object(
                     Bucket=self.bucket,
                     Key=f"{self.prefix}/{remote_ref}/{sha}.bundle",
@@ -263,6 +277,8 @@ class S3Remote:
                 self.s3.delete_object(Bucket=self.bucket, Key=remote_to_remove)
 
             if self.uri_scheme == UriScheme.S3_ZIP:
+                if crypto.encryption_enabled():
+                    return f'error {remote_ref} "s3+zip remotes cannot be used with client-side encryption"?\n'
                 # Create and push a zip archive next to the bundle file
                 # Example use-case: Repo on S3 as Source for AWS CodePipeline
                 commit_msg = git.get_last_commit_message()
@@ -281,6 +297,9 @@ class S3Remote:
                 )
 
             return f"ok {remote_ref}\n"
+        except crypto.EncryptionError as e:
+            logger.info(f"fatal: {e}\n")
+            return f'error {remote_ref} "{e}"?\n'
         except git.GitError:
             logger.info(f"fatal: {local_ref} not found\n")
             return f'error {remote_ref} "{local_ref} not found"?\n'
@@ -297,8 +316,10 @@ class S3Remote:
                 except Exception as e:
                     logger.info(f"failed to release lock {lock_key} for {remote_ref}: {e}")
                     return f'error {remote_ref} "failed to release lock. You may need to manually remove the lock {lock_key} from the server or use git-s3 doctor to fix."?\n'
-            if sha and os.path.exists(f"{temp_dir}/{sha}.bundle"):
-                os.remove(f"{temp_dir}/{sha}.bundle")
+            if sha:
+                for suffix in ("", ".age"):
+                    if os.path.exists(f"{temp_dir}/{sha}.bundle{suffix}"):
+                        os.remove(f"{temp_dir}/{sha}.bundle{suffix}")
 
     def init_remote_head(self, ref: str) -> None:
         """Initialise the remote HEAD reference if it does not exist
@@ -488,6 +509,14 @@ class S3Remote:
 
             # Wait for all fetch commands to complete
             concurrent.futures.wait(futures)
+
+            # Make decryption problems visible instead of silently dropping them
+            for future in futures:
+                exc = future.exception()
+                if isinstance(exc, crypto.EncryptionError):
+                    sys.stderr.write(f"fatal: {exc}\n")
+                    sys.stderr.flush()
+                    sys.exit(1)
 
         logger.info(f"Completed processing {len(cmds)} fetch commands in parallel")
 

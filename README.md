@@ -103,6 +103,28 @@ Before you can use `git-remote-s3`, you must:
 
 All data is encrypted at rest and in transit by default. To add an additional layer of security you can use customer managed KMS keys to encrypt the data at rest on the S3 bucket. We recommend to use [Bucket keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html) to minimize the KMS costs.
 
+#### Client-side encryption (age)
+
+For storage providers without KMS (e.g. Cloudflare R2), or if you don't want the provider to ever hold a key, bundles can be encrypted locally with [age](https://age-encryption.org) before upload and decrypted after download. Install the extra and set two environment variables:
+
+```bash
+pip install 'git-remote-s3[encryption]'
+age-keygen -o ~/.config/git-remote-s3/identity.txt          # prints the public key (age1...)
+
+# push: encrypt to one or more recipients (age1... or ssh-ed25519/ssh-rsa public keys),
+# given as a comma-separated list or a file with one per line
+export GIT_REMOTE_S3_AGE_RECIPIENTS=age1...
+# fetch/clone: private identity (AGE-SECRET-KEY-... or an unencrypted OpenSSH private key)
+export GIT_REMOTE_S3_AGE_IDENTITY=~/.config/git-remote-s3/identity.txt
+```
+
+Fetch auto-detects encrypted bundles, so only the identity is needed to read, and only recipients to write. Notes:
+
+- Bundle contents (all file contents, commit messages, history) are encrypted. Object keys are not, so the provider can still see the repo prefix, branch names, commit SHAs, object sizes and push times. The `HEAD` object is also left in plaintext.
+- Lose the identity and the data is unrecoverable. Back it up.
+- To revoke a recipient, rotate recipients and re-push each branch (old bundles remain readable with the old key).
+- Not supported with `s3+zip://` remotes or `git-lfs-s3` (LFS objects are uploaded unencrypted).
+
 ### Access control
 
 Access control to the remote is ensured via IAM permissions, and can be controlled at:
